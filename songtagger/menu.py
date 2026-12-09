@@ -10,7 +10,9 @@ command-line mode:
 import os
 import sys
 
-from . import config
+import time
+
+from . import backup, config
 from .cli import main as cli_main
 
 
@@ -18,6 +20,14 @@ def ask(prompt, default=""):
     suffix = f" [{default}]" if default else ""
     answer = input(f"{prompt}{suffix}: ").strip()
     return answer or default
+
+
+def ask_path(prompt, default=""):
+    """A path; quotes added by dragging a file into the terminal are removed."""
+    value = ask(prompt, default)
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
 
 
 def ask_yes(prompt, default=False):
@@ -29,7 +39,7 @@ def ask_yes(prompt, default=False):
 
 
 def root_prompt():
-    return ask("Music folder", os.path.expanduser("~/Music"))
+    return ask_path("Music folder", os.path.expanduser("~/Music"))
 
 
 def exclude_prompt():
@@ -52,7 +62,7 @@ def menu_plan():
     args = ["plan", root_prompt()]
     add_excludes(args, exclude_prompt())
 
-    out = ask("Review CSV path", "plan.csv")
+    out = ask_path("Review CSV path", "plan.csv")
     threshold = ask("Auto-confidence threshold", "0.8")
     country = ask("iTunes store country (two letters)", config.default_country())
     args.extend(("-o", out, "--threshold", threshold, "--country", country))
@@ -74,18 +84,20 @@ def menu_plan():
 
 
 def menu_apply():
-    plan = ask("Plan CSV path", "plan.csv")
-    args = ["apply", plan]
-    if ask_yes("Preview without writing changes", True):
-        args.append("--dry-run")
-    cli_main(args)
+    plan = ask_path("Plan CSV path", "plan.csv")
+    if not ask_yes("Preview first, without writing anything", True):
+        cli_main(["apply", plan])
+        return
+    would_change = cli_main(["apply", plan, "--dry-run"])
+    if would_change and ask_yes(f"\nWrite these changes to {would_change} files now", False):
+        cli_main(["apply", plan])
 
 
 def menu_dupes():
     args = ["dupes", root_prompt()]
     add_excludes(args, exclude_prompt())
 
-    move_to = ask("Move extra copies to (leave blank to list only)", "")
+    move_to = ask_path("Move extra copies to (leave blank to list only)", "")
     if move_to:
         args.extend(("--move-to", move_to))
 
@@ -99,19 +111,37 @@ def menu_rename():
     fmt = ask("Filename format", "{artist} - {title}")
     args.extend(("--format", fmt))
 
-    plan = ask("Rename only rows approved in a plan (leave blank)", "")
+    plan = ask_path("Rename only rows approved in a plan (leave blank)", "")
     if plan:
         args.extend(("--from-plan", plan))
-    if ask_yes("Apply renames instead of previewing", False):
-        args.append("--apply")
+    count = cli_main(args)  # preview
+    if count and ask_yes(f"\nRename these {count} files now", False):
+        cli_main(args + ["--apply"])
 
-    cli_main(args)
+
+def describe_backup(path):
+    name = os.path.basename(path)
+    kind = "renames" if name.startswith("renames") else "tag changes"
+    try:
+        n = len(backup.load(path))
+    except (OSError, ValueError):
+        n = "?"
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
+    return f"{when}  {kind}, {n} files"
 
 
 def menu_undo():
-    backup = ask("Backup JSON path", "")
-    if backup:
-        cli_main(["undo", backup])
+    recent = backup.recent(config.backup_dir())
+    if recent:
+        print("Recent changes (newest first):")
+        for i, path in enumerate(recent, 1):
+            print(f"  {i}. {describe_backup(path)}")
+    choice = ask_path("Number to undo, or the path of a backup or moved.json", "")
+    if not choice:
+        return
+    if choice.isdigit() and 1 <= int(choice) <= len(recent):
+        choice = recent[int(choice) - 1]
+    cli_main(["undo", choice])
 
 
 def show_menu():

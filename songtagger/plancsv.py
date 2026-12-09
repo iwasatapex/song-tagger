@@ -4,6 +4,11 @@ import io
 import re
 import sys
 
+
+class PlanError(ValueError):
+    """The file isn't a song-tagger plan."""
+
+
 # A UTF-8 byte-order mark tells Excel the file is UTF-8; without it Excel shows
 # non-Latin titles and paths as garbage. Python's "utf-8-sig" writes it and also
 # reads files with or without it.
@@ -34,7 +39,7 @@ def read_plan(path):
     rows = list(rd)
     cols = rd.fieldnames or []
     if "file" not in cols or "action" not in cols:
-        raise ValueError(f"{path} doesn't look like a song-tagger plan (no 'file'/'action' columns)")
+        raise PlanError(f"{path} doesn't look like a song-tagger plan (no 'file'/'action' columns)")
     return cols, rows
 
 

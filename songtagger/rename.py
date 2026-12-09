@@ -1,10 +1,8 @@
 """Rename files from their tags, e.g. 'Artist - Title.mp3'."""
-import json
 import os
 import re
-import time
 
-from . import tags as T
+from . import backup
 from .parse import is_junk, is_messy
 
 DEFAULT_FORMAT = "{artist} - {title}"
@@ -104,35 +102,34 @@ def run(root, apply=False, fmt=DEFAULT_FORMAT, backup_dir=None, log=print, exclu
         + ", ".join(f"({v} {k})" for k, v in reasons.items()))
 
     if apply and renames:
-        os.makedirs(backup_dir, exist_ok=True)
-        bpath = os.path.join(backup_dir, time.strftime("renames-%Y%m%d-%H%M%S.json"))
         done = []
         try:
-            for r in renames:
-                try:
-                    os.rename(r["from"], r["to"])
+            with backup.BackupLog(backup_dir, "renames") as blog:
+                for r in renames:
+                    if os.path.exists(r["to"]) and not os.path.samefile(r["to"], r["from"]):
+                        log(f"  skipped {r['from']}: {r['to']} appeared meanwhile")
+                        continue
+                    try:
+                        os.rename(r["from"], r["to"])
+                    except OSError as e:
+                        log(f"  ERROR {r['from']}: {e}")
+                        continue
+                    blog.add(r)
                     done.append(r)
-                except OSError as e:
-                    log(f"  ERROR {r['from']}: {e}")
         finally:
-            with open(bpath, "w", encoding="utf-8") as fh:
-                json.dump(done, fh, indent=1, ensure_ascii=False)
-        log(f"Renamed {len(done)} files. Undo with:\n  song-tagger undo {bpath}")
-        if from_plan and done:
-            _repoint_plan(from_plan, {r["from"]: r["to"] for r in done})
+            if from_plan and done:  # keep the plan pointing at the files, even if interrupted
+                _repoint_plan(from_plan, {r["from"]: r["to"] for r in done})
+        if done:
+            log(f"Renamed {len(done)} files. Undo with:\n  song-tagger undo \"{blog.path}\"")
+        else:
+            log("No files were renamed.")
     elif renames:
         log("Preview only. Run again with --apply to rename.")
+    return len(renames)
 
 
 def undo(entries, log=print):
-    n = 0
-    for r in reversed(entries):
-        if os.path.exists(r["to"]) and not os.path.exists(r["from"]):
-            os.rename(r["to"], r["from"])
-            n += 1
-        else:
-            log(f"  skipped {r['to']} (moved or replaced since)")
-    log(f"Restored {n} filenames")
+    return backup.undo_moves(entries, log)
 
 
 def _repoint_plan(plan, mapping):

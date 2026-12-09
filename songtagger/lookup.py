@@ -13,6 +13,10 @@ from .parse import VERSION_RE, coverage, sim, token_f1
 UA = "song-tagger/0.1 (personal music library tagger)"
 
 
+class LookupUnavailable(RuntimeError):
+    """The service can't be reached or keeps refusing: no point trying the next song."""
+
+
 class Http:
     """requests wrapper with a JSON disk cache and per-host rate limiting."""
 
@@ -22,8 +26,9 @@ class Http:
         self.last = {}
         self.cache = {}
         try:
-            with open(cache_path, encoding="utf-8") as fh:
-                self.cache = json.load(fh)
+            if cache_path:  # None: no disk cache
+                with open(cache_path, encoding="utf-8") as fh:
+                    self.cache = json.load(fh)
         except FileNotFoundError:
             pass
         except ValueError:  # half-written or corrupt cache: start over rather than crash
@@ -39,6 +44,7 @@ class Http:
         key = url + "?" + json.dumps(payload, sort_keys=True)
         if cache and key in self.cache:
             return self.cache[key]
+        last_problem = "no answer"
         for attempt in range(5):
             wait = self.intervals.get(host, 0) - (time.time() - self.last.get(host, 0))
             if wait > 0:
@@ -47,10 +53,12 @@ class Http:
             try:
                 r = (self.s.post(url, data=data, timeout=30) if data
                      else self.s.get(url, params=params, timeout=30))
-            except requests.RequestException:
-                time.sleep(5 * (attempt + 1))
+            except requests.RequestException as e:
+                last_problem = f"can't connect ({type(e).__name__})"
+                time.sleep(2 ** attempt)  # 1+2+4+8+16 s: a dropped Wi-Fi often comes back
                 continue
             if r.status_code in (403, 429, 503):  # rate limited: back off
+                last_problem = f"the server keeps refusing (HTTP {r.status_code})"
                 time.sleep(20 * (attempt + 1))
                 continue
             if r.status_code == 400 and "json" in r.headers.get("content-type", ""):
@@ -63,7 +71,7 @@ class Http:
                 if self.dirty >= 10:
                     self.flush()
             return out
-        raise RuntimeError(f"giving up on {url}")
+        raise LookupUnavailable(f"{host}: {last_problem}")
 
     def get_bytes(self, url):
         r = self.s.get(url, timeout=60)
@@ -73,6 +81,8 @@ class Http:
     def flush(self):
         """Merge our entries into the cache file. Safe with several runs at once:
         each writes its own temp file and the rename is atomic."""
+        if not self.cache_path or not self.dirty:
+            return
         os.makedirs(os.path.dirname(self.cache_path), exist_ok=True)
         try:
             with open(self.cache_path, encoding="utf-8") as fh:
