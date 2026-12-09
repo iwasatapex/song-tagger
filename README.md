@@ -1,5 +1,7 @@
 # song-tagger
 
+[![tests](https://github.com/iwasatapex/song-tagger/actions/workflows/tests.yml/badge.svg)](https://github.com/iwasatapex/song-tagger/actions/workflows/tests.yml)
+
 Fills in missing song information (title, artist, album, album artist, year, genre,
 track number, cover art) in a music folder. It never changes anything without a review step.
 
@@ -29,6 +31,7 @@ Needs Python 3.10 or newer. Works on Linux, macOS and Windows.
 Linux / macOS:
 
 ```sh
+git clone https://github.com/iwasatapex/song-tagger
 cd song-tagger
 python3 -m venv .venv && .venv/bin/pip install .
 source .venv/bin/activate          # fish: source .venv/bin/activate.fish
@@ -37,6 +40,7 @@ source .venv/bin/activate          # fish: source .venv/bin/activate.fish
 Windows (PowerShell):
 
 ```powershell
+git clone https://github.com/iwasatapex/song-tagger
 cd song-tagger
 py -m venv .venv; .venv\Scripts\pip install .
 .venv\Scripts\Activate.ps1
@@ -69,7 +73,8 @@ song-tagger
 ```
 
 The menu covers scanning, planning, applying, duplicate detection, renaming, and
-undoing changes. You can also pass command arguments directly:
+undoing changes. Long steps (reading tags, looking songs up, applying,
+fingerprinting) show a progress bar with the percentage done and the time left. You can also pass command arguments directly:
 
 ```sh
 song-tagger scan                       # what's missing, per folder (default ~/Music)
@@ -79,6 +84,7 @@ song-tagger plan -o plan.csv           # look everything up (≈3 s/file, cached
 song-tagger apply plan.csv --dry-run   # show exactly what would be written
 song-tagger apply plan.csv             # write it (prints the undo command)
 song-tagger undo <backup file>         # revert, using the path apply printed
+#   (in the menu, "Undo changes" lists your recent applies and renames to pick from)
 ```
 
 Without the `song-tagger` command, `python3 run.py` or `python -m songtagger` from the
@@ -94,6 +100,8 @@ Useful `plan` options: `--only "Hindi Songs"` (path filter), `--limit 20` (test 
 default comes from your system region, or set `SONG_TAGGER_COUNTRY`), `--no-cover`, `-x "Folder"` (exclude a folder, repeatable).
 `--redo plan.csv` looks up only that plan's `review`, `nomatch`, `error` and `no` rows
 again and updates the plan in place, keeping your decisions on the other rows.
+Without `--redo`, an existing plan with the same name is kept as
+`plan-previous-<date>.csv` before the new one is written, so your edits are never lost.
 
 Other commands:
 
@@ -104,9 +112,14 @@ song-tagger rename --from-plan plan.csv --apply
 ```
 
 `dupes` keeps the best copy (lossless, then bitrate, then most complete tags) and only
-lists the others unless you pass `--move-to`. `rename --format` accepts `{artist}`,
-`{title}`, `{album}`, `{year}` and `{track}`. A rename can be reverted with `undo` like an
-apply.
+lists the others unless you pass `--move-to`, which moves them there (keeping the folder
+layout and never overwriting a file) and records every move in `moved.json` in that
+folder; `song-tagger undo <that folder>/moved.json` puts them back. `rename --format`
+accepts `{artist}`, `{title}`, `{album}`, `{year}` and `{track}`. A rename can be
+reverted with `undo` like an apply.
+
+Every apply, rename and move is recorded the moment it happens, so even a run that is
+interrupted or killed halfway can be undone.
 
 ### Plan actions
 
@@ -140,8 +153,6 @@ pip install -e '.[test]' && python -m pytest
 ## Limits
 
 - `.webm`, `.wma` and `.wav` files can't hold tags with this tool and are skipped.
-- Files moved by `dupes --move-to` are listed in `moved.json` in that folder; `undo`
-  doesn't reverse them.
 - Files that `mutagen` can't read (corrupt MP3s) are listed by `scan` and skipped.
 - Without an AcoustID key, a file named only by its title (no artist anywhere) is always
   marked `review`, because a title alone can match the wrong song.

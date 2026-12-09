@@ -67,6 +67,11 @@ def write(path, values, cover=None):
         _add_cover(path, cover, v2)
 
 
+def is_image(data):
+    """True for JPEG or PNG bytes (not, say, an HTML error page)."""
+    return bool(data) and (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n")
+
+
 def _mime(data):
     return "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
 

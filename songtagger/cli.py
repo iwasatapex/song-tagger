@@ -10,16 +10,17 @@ import collections
 import json
 import os
 import re
-import sys
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
 
-from . import config
+from . import backup, config
 from . import tags as T
-from .plancsv import approved, fix_spreadsheet_value, read_plan, write_plan
-from .lookup import Http, acoustid_lookup, best_itunes
+from .progress import Progress, echo
+from .plancsv import PlanError, approved, fix_spreadsheet_value, read_plan, write_plan
+from .lookup import Http, LookupUnavailable, acoustid_lookup, best_itunes
 from .parse import tidy_title, build_hints, coverage, is_junk, is_messy, sim, token_f1
 
 CORE = ["title", "artist", "album", "date", "genre", "tracknumber"]
@@ -30,7 +31,7 @@ def find_audio(root, exclude=()):
     """Audio files under root. `exclude`: folder names (or paths relative to root) to skip."""
     skipped = []
     files = []
-    excl = {e.strip("/").lower() for e in exclude}
+    excl = {os.path.normpath(e.strip("/\\")).lower() for e in exclude if e.strip("/\\")}
     for d, dirs, fs in os.walk(root):
         rel = os.path.relpath(d, root)
         dirs[:] = sorted(x for x in dirs if not x.startswith(".")
@@ -45,14 +46,18 @@ def find_audio(root, exclude=()):
     return files, skipped
 
 
-def read_all(files):
+def read_all(files, label="Reading tags"):
     def one(p):
         try:
             return p, *T.read(p)
         except Exception as e:  # corrupt / unreadable file
             return p, None, False, str(e)
-    with ThreadPoolExecutor(8) as ex:
-        return list(ex.map(one, files))
+    out = []
+    with ThreadPoolExecutor(8) as ex, Progress(len(files), label) as bar:
+        for r in ex.map(one, files):
+            out.append(r)
+            bar.update(note=os.path.basename(r[0]))
+    return out
 
 
 # ---------------- scan ----------------
@@ -101,13 +106,13 @@ def decide(path, root, tags, has_cover, dur, http, a):
         try:
             fp = acoustid_lookup(http, path, a.acoustid_key)
         except FileNotFoundError:
-            print("    fpcalc (chromaprint) is not installed: fingerprinting off for this run",
-                  file=sys.stderr)
+            echo("    fpcalc (chromaprint) is not installed: fingerprinting off for this run",
+                 err=True)
             a.acoustid_key = ""
         except Exception as e:
-            print(f"    acoustid failed: {e}", file=sys.stderr)
+            echo(f"    acoustid failed: {e}", err=True)
             if "API key" in str(e):
-                print("    -> turning fingerprinting off for this run; check your key", file=sys.stderr)
+                echo("    -> turning fingerprinting off for this run; check your key", err=True)
                 a.acoustid_key = ""
         if fp:
             hints.title, hints.artist, hints.artist_known = fp["title"], fp["artist"], True
@@ -214,22 +219,36 @@ def cmd_plan(a):
     http = Http(config.cache_file(),
                 {"itunes": a.itunes_interval, "acoustid": 0.34})
     rows = []
+    offline = 0  # songs in a row for which the service couldn't be reached
     try:
-        for i, (p, t, c, d) in enumerate(todo, 1):
-            try:
-                row = decide(p, a.root, t, c, d, http, a)
-            except requests.HTTPError as e:
-                resp = e.response
-                if resp is not None and resp.status_code == 400 and "itunes.apple.com" in resp.url:
-                    print(f"iTunes rejected the search. Is --country {a.country} a real store "
-                          "code (US, GB, IN, DE...)? Stopping.", file=sys.stderr)
-                    break
-                row = {"action": "error", "confidence": "0", "source": str(e)[:80], "file": p}
-            except Exception as e:
-                row = {"action": "error", "confidence": "0", "source": str(e)[:80], "file": p}
-            rows.append(row)
-            print(f"[{i}/{len(todo)}] {row['action']:7} {row['confidence']:>4}  "
-                  f"{os.path.relpath(p, a.root)}  ->  {row.get('matched', '')}", flush=True)
+        with Progress(len(todo), "Looking up") as bar:
+            for i, (p, t, c, d) in enumerate(todo, 1):
+                bar.current(os.path.basename(p))
+                try:
+                    row = decide(p, a.root, t, c, d, http, a)
+                except requests.HTTPError as e:
+                    resp = e.response
+                    if (resp is not None and resp.status_code == 400
+                            and "itunes.apple.com" in resp.url):
+                        echo(f"iTunes rejected the search. Is --country {a.country} a real "
+                             "store code (US, GB, IN, DE...)? Stopping.", err=True)
+                        break
+                    row = {"action": "error", "confidence": "0", "source": str(e)[:80], "file": p}
+                except LookupUnavailable as e:
+                    offline += 1
+                    if offline >= 2:
+                        echo(f"Stopping: {e}. Check your internet connection and run the same "
+                             "command again; songs already looked up are cached.", err=True)
+                        break
+                    row = {"action": "error", "confidence": "0", "source": str(e)[:80], "file": p}
+                except Exception as e:
+                    row = {"action": "error", "confidence": "0", "source": str(e)[:80], "file": p}
+                else:
+                    offline = 0
+                rows.append(row)
+                echo(f"[{i}/{len(todo)}] {row['action']:7} {row['confidence']:>4}  "
+                     f"{os.path.relpath(p, a.root)}  ->  {row.get('matched', '')}")
+                bar.update()
     except KeyboardInterrupt:
         print("\ninterrupted: writing what we have so far")
     finally:
@@ -245,7 +264,17 @@ def cmd_plan(a):
     a.out = a.out or "plan.csv"
     order = {"auto": 0, "yes": 0, "review": 1, "nomatch": 2, "error": 3, "nothing": 4}
     rows.sort(key=lambda r: (order.get(r["action"], 9), r["file"]))
-    write_plan(a.out, COLS, rows)
+    if prev is None and os.path.exists(a.out):
+        # never lose the yes/no decisions in an earlier plan with the same name
+        base, ext = os.path.splitext(a.out)
+        kept = backup.unique_path(f"{base}-previous-{time.strftime('%Y%m%d-%H%M%S')}{ext}")
+        try:
+            shutil.copy2(a.out, kept)
+            print(f"\nYour earlier {os.path.basename(a.out)} was kept as {kept}")
+        except OSError as e:
+            print(f"\nCan't keep a copy of the earlier {a.out} ({e}); writing a new file instead.")
+            a.out = backup.unique_path(a.out)
+    a.out = save_plan(a.out, rows)
     cnt = collections.Counter(r["action"] for r in rows)
     print(f"\nWrote {a.out}: " + ", ".join(f"{v} {k}" for k, v in cnt.most_common()))
     print("Open it in a spreadsheet. Rows marked 'auto' will be applied; change 'review' to 'yes'\n"
@@ -254,79 +283,112 @@ def cmd_plan(a):
           f"  song-tagger apply {a.out}")
 
 
+def save_plan(path, rows):
+    """Write the plan; if that file can't be written (e.g. it's open in Excel on Windows),
+    write a new file next to it rather than lose the lookups. Returns the path used."""
+    try:
+        write_plan(path, COLS, rows)
+        return path
+    except OSError as e:
+        base, ext = os.path.splitext(path)
+        alt = backup.unique_path(f"{base}-{time.strftime('%Y%m%d-%H%M%S')}{ext or '.csv'}")
+        print(f"\nCouldn't write {path} ({e.strerror or e}); is it open in a spreadsheet?")
+        try:
+            write_plan(alt, COLS, rows)
+        except OSError:
+            alt = os.path.join(config.backup_dir(), os.path.basename(alt))
+            os.makedirs(os.path.dirname(alt), exist_ok=True)
+            write_plan(alt, COLS, rows)
+        print(f"Saved it as {alt} instead.")
+        return alt
+
+
 # ---------------- apply / undo ----------------
 
 def cmd_apply(a):
     rows = [r for r in read_plan(a.plan)[1] if approved(r)]
-    bdir = config.backup_dir()
-    os.makedirs(bdir, exist_ok=True)
-    bpath = os.path.join(bdir, time.strftime("backup-%Y%m%d-%H%M%S.json"))
-    http = Http(config.cache_file(), {})
-    covers, log, n_err = {}, [], 0
+    http = Http(None, {})  # cover downloads only: no need to load the lookup cache
+    covers, n_err, n_preview = {}, 0, 0
+    log = backup.BackupLog(config.backup_dir(), "backup")
     print(f"{'Dry run: would apply' if a.dry_run else 'Applying'} {len(rows)} rows")
     try:
-        for r in rows:
-            p = r["file"]
-            try:
-                cur, has_cover, _ = T.read(p)
-                old = json.loads(r.get("replacing") or "{}")
-                vals = {}
-                for k in T.FIELDS:
-                    v = (r.get(k) or "").strip()
-                    if not v:
+        label = "Checking" if a.dry_run else "Applying"
+        with Progress(len(rows), label) as bar:
+            for r in bar.track(rows, lambda r: os.path.basename(r["file"])):
+                p = r["file"]
+                try:
+                    cur, has_cover, _ = T.read(p)
+                    old = json.loads(r.get("replacing") or "{}")
+                    vals = {}
+                    for k in T.FIELDS:
+                        v = (r.get(k) or "").strip()
+                        if not v:
+                            continue
+                        fixed = fix_spreadsheet_value(k, v)
+                        if fixed is None:
+                            echo(f"  skipping {k} {v!r} for {p}: not a valid {k} "
+                                 "(a spreadsheet may have reformatted it)")
+                            continue
+                        if fixed != cur[k] and (not cur[k] or (k in old and cur[k] == old[k])):
+                            vals[k] = fixed
+                    before = {k: cur[k] for k in vals if cur[k]}
+                    cover = None
+                    url = r.get("cover_url", "").strip()
+                    if url and not has_cover and a.dry_run:
+                        cover = b"(cover)"  # previewing: no need to download it
+                    elif url and not has_cover:
+                        if url not in covers:
+                            try:
+                                data = http.get_bytes(url)
+                                if not T.is_image(data):
+                                    raise ValueError("the server did not send a JPEG or PNG")
+                                covers[url] = data
+                            except Exception as e:
+                                echo(f"  cover download failed for {p}: {e}")
+                                covers[url] = None
+                        cover = covers[url]
+                    if not vals and not cover:
                         continue
-                    fixed = fix_spreadsheet_value(k, v)
-                    if fixed is None:
-                        print(f"  skipping {k} {v!r} for {p}: not a valid {k} "
-                              "(a spreadsheet may have reformatted it)")
+                    if a.dry_run:
+                        echo(f"  {p}: {vals}{' + cover' if cover else ''}")
+                        n_preview += 1
                         continue
-                    if fixed != cur[k] and (not cur[k] or (k in old and cur[k] == old[k])):
-                        vals[k] = fixed
-                before = {k: cur[k] for k in vals if cur[k]}
-                cover = None
-                url = r.get("cover_url", "").strip()
-                if url and not has_cover and a.dry_run:
-                    cover = b"(cover)"  # previewing: no need to download it
-                elif url and not has_cover:
-                    if url not in covers:
-                        try:
-                            covers[url] = http.get_bytes(url)
-                        except Exception as e:
-                            print(f"  cover download failed for {p}: {e}")
-                            covers[url] = None
-                    cover = covers[url]
-                if not vals and not cover:
-                    continue
-                if a.dry_run:
-                    print(f"  {p}: {vals}{' + cover' if cover else ''}")
-                    continue
-                T.write(p, vals, cover)
-                log.append({"file": p, "added": vals, "before": before,
-                            "cover_added": bool(cover)})
-            except Exception as e:
-                n_err += 1
-                print(f"  ERROR {p}: {e}")
+                    T.write(p, vals, cover)
+                    log.add({"file": p, "added": vals, "before": before,
+                             "cover_added": bool(cover)})
+                except Exception as e:
+                    n_err += 1
+                    echo(f"  ERROR {p}: {e}")
+    except KeyboardInterrupt:
+        print("\ninterrupted: stopped before the remaining files")
     finally:
-        if log:
-            with open(bpath, "w", encoding="utf-8") as fh:
-                json.dump(log, fh, indent=1, ensure_ascii=False)
-    if not a.dry_run:
-        print(f"Updated {len(log)} files ({n_err} errors). Undo with:\n  song-tagger undo {bpath}")
+        log.close()
+    if a.dry_run:
+        print(f"{n_preview} files would change ({n_err} errors). Nothing was written.")
+    elif log.count:
+        print(f"Updated {log.count} files ({n_err} errors). Undo with:\n"
+              f"  song-tagger undo \"{log.path}\"")
+    else:
+        print(f"Nothing to change ({n_err} errors).")
+    return n_preview
 
 
 def cmd_undo(a):
-    with open(a.backup, encoding="utf-8") as fh:
-        log = json.load(fh)
-    if log and "to" in log[0]:  # a rename log
-        from .rename import undo
-        undo(log)
+    log = backup.load(a.backup)
+    if not log:
+        print("That backup is empty: nothing to undo.")
         return
-    for e in log:
+    if "to" in log[0]:  # a rename log, or the moved.json that dupes --move-to writes
+        backup.undo_moves(log)
+        return
+    n = 0
+    for e in reversed(log):
         try:
             T.undo(e["file"], e["added"], e.get("before", {}), e["cover_added"])
+            n += 1
         except Exception as ex:
             print(f"  ERROR {e['file']}: {ex}")
-    print(f"Reverted {len(log)} files")
+    print(f"Reverted {n} of {len(log)} files")
 
 
 def cmd_dupes(a):
@@ -336,7 +398,7 @@ def cmd_dupes(a):
 
 def cmd_rename(a):
     from .rename import run
-    run(a.root, apply=a.apply, fmt=a.format, backup_dir=config.backup_dir(),
+    return run(a.root, apply=a.apply, fmt=a.format, backup_dir=config.backup_dir(),
         exclude=a.exclude, from_plan=a.from_plan)
 
 
@@ -405,6 +467,11 @@ def main(argv=None):
     s.set_defaults(fn=cmd_undo)
 
     a = ap.parse_args(argv)
+    for name in ("out", "redo", "plan", "backup", "from_plan", "move_to"):
+        if getattr(a, name, None):  # "~/plan.csv" typed in the menu isn't expanded by a shell
+            setattr(a, name, os.path.expanduser(a.__dict__[name].strip()))
+    if getattr(a, "also", None):
+        a.also = [os.path.abspath(os.path.expanduser(p)) for p in a.also]
     if getattr(a, "root", None):
         a.root = os.path.abspath(os.path.expanduser(a.root))
         if not os.path.isdir(a.root):
@@ -417,7 +484,15 @@ def main(argv=None):
             check_format(a.format)
         except ValueError as e:
             ap.error(str(e))
-    a.fn(a)
+    try:
+        return a.fn(a)
+    except (FileNotFoundError, IsADirectoryError, PermissionError, PlanError) as e:
+        # a mistyped path or a file that isn't a plan: say so, without a traceback
+        if isinstance(e, OSError) and e.strerror:
+            msg = f"{e.filename}: {e.strerror}" if e.filename else e.strerror
+        else:
+            msg = str(e)
+        ap.exit(1, f"song-tagger: error: {msg}\n")
 
 
 if __name__ == "__main__":

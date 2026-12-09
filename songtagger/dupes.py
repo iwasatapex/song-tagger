@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
 from . import tags as T
+from .progress import Progress
 
 CORE = ["title", "artist", "album", "date", "genre", "tracknumber"]
 
@@ -63,8 +64,12 @@ def keep_rank(path, i):
 
 
 def find_groups(files, threshold=0.85, duration_window=10, progress=print):
-    with ThreadPoolExecutor(os.cpu_count() or 4) as ex:
-        fps = list(ex.map(lambda p: (p, raw_fingerprint(p)), files))
+    fps = []
+    with (ThreadPoolExecutor(os.cpu_count() or 4) as ex,
+          Progress(len(files), "Fingerprinting") as bar):
+        for p, r in ex.map(lambda p: (p, raw_fingerprint(p)), files):
+            fps.append((p, r))
+            bar.update(note=os.path.basename(p))
     fps = [(p, d, fp) for p, r in fps if r for d, fp in [r]]
     fps.sort(key=lambda x: x[1])
     progress(f"fingerprinted {len(fps)} files, comparing...")
@@ -77,12 +82,13 @@ def find_groups(files, threshold=0.85, duration_window=10, progress=print):
             i = parent[i]
         return i
 
-    for i, (_, di, fi) in enumerate(fps):
-        for j in range(i + 1, len(fps)):
-            if fps[j][1] - di > duration_window:
-                break
-            if similarity(fi, fps[j][2]) >= threshold:
-                parent[root(j)] = root(i)
+    with Progress(len(fps), "Comparing") as bar:
+        for i, (_, di, fi) in enumerate(bar.track(fps)):
+            for j in range(i + 1, len(fps)):
+                if fps[j][1] - di > duration_window:
+                    break
+                if similarity(fi, fps[j][2]) >= threshold:
+                    parent[root(j)] = root(i)
 
     # Same artist + title in the tags: compare whatever the length (a music video
     # has an intro), allowing a shift of about a minute and a slightly lower bar.
@@ -92,14 +98,15 @@ def find_groups(files, threshold=0.85, duration_window=10, progress=print):
         return {m[1].lower() for m in VERSION_RE.finditer(f"{os.path.basename(p)} {title}")}
 
     by_name, ver = {}, {}
-    for i, (p, _, _) in enumerate(fps):
-        try:
-            t, _, _ = T.read(p)
-        except Exception:
-            continue
-        if t["title"] and t["artist"]:
-            by_name.setdefault((norm(t["artist"]), norm(t["title"])), []).append(i)
-            ver[i] = versions(p, t["title"])
+    with Progress(len(fps), "Matching tags") as bar:
+        for i, (p, _, _) in enumerate(bar.track(fps)):
+            try:
+                t, _, _ = T.read(p)
+            except Exception:
+                continue
+            if t["title"] and t["artist"]:
+                by_name.setdefault((norm(t["artist"]), norm(t["title"])), []).append(i)
+                ver[i] = versions(p, t["title"])
     for idx in by_name.values():
         for x in range(len(idx)):
             for y in range(x + 1, len(idx)):
@@ -110,7 +117,7 @@ def find_groups(files, threshold=0.85, duration_window=10, progress=print):
                     parent[root(j)] = root(i)
 
     groups = {}
-    for i, (p, d, _) in enumerate(fps):
+    for i, (p, _, _) in enumerate(fps):
         groups.setdefault(root(i), []).append(p)
     return [g for g in groups.values() if len(g) > 1]
 
@@ -120,8 +127,12 @@ def run(root, move_to=None, extra=(), log=print, exclude=()):
     if not shutil.which("fpcalc"):
         log("dupes needs fpcalc: install chromaprint (e.g. 'chromaprint' or 'libchromaprint-tools')")
         return
+    exclude = list(exclude)
+    if move_to and _inside(os.path.abspath(move_to), root):
+        # the dupes folder inside the library: don't count what's already in it
+        exclude.append(os.path.relpath(os.path.abspath(move_to), root))
     files, _ = find_audio(root, exclude)
-    files += [p for p in extra if os.path.exists(p)]
+    files += [os.path.abspath(p) for p in extra if os.path.isfile(p)]
     groups = find_groups(files, progress=log)
     plan = []
     for g in groups:
@@ -131,36 +142,57 @@ def run(root, move_to=None, extra=(), log=print, exclude=()):
 
     n_extra = sum(len(r) for _, r, _ in plan)
     for keep, remove, infos in sorted(plan):
-        fmt = lambda p: (f'{os.path.relpath(p, os.path.dirname(root))}  '
-                         f'({infos[p]["bitrate"]} kbps, {infos[p]["filled"]}/6 tags)')
+        def fmt(p, infos=infos):
+            return (f'{os.path.relpath(p, os.path.dirname(root))}  '
+                    f'({infos[p]["bitrate"]} kbps, {infos[p]["filled"]}/6 tags)')
         log(f"KEEP    {fmt(keep)}")
         for p in remove:
             log(f"  dupe  {fmt(p)}")
     log(f"\n{len(plan)} songs stored more than once; {n_extra} extra copies")
 
     if move_to and plan:
-        moved = []
+        move_plan(plan, root, move_to, log)
+
+
+def _inside(path, folder):
+    return os.path.normcase(path).startswith(os.path.normcase(folder.rstrip(os.sep) + os.sep))
+
+
+def move_plan(plan, root, move_to, log=print):
+    """Move the extra copies to move_to (keeping their folder layout) and, when the best
+    copy lives outside the library, put it where the library copy was. Every move is
+    added to move_to/moved.json as it happens, so `song-tagger undo` can reverse it."""
+    from .backup import move, unique_path
+    os.makedirs(move_to, exist_ok=True)
+    n = 0
+    with open(os.path.join(move_to, "moved.json"), "a", encoding="utf-8") as record:
+        def do_move(src, dest):
+            nonlocal n
+            move(src, dest)
+            record.write(json.dumps({"from": src, "to": dest}, ensure_ascii=False) + "\n")
+            record.flush()
+            n += 1
+
         for keep, remove, _ in plan:
-            if not keep.startswith(root + os.sep):
-                # best copy lives outside the library (e.g. ~/Downloads): bring it in
-                inside = [p for p in remove if p.startswith(root + os.sep)]
-                if inside:
-                    dest = os.path.join(os.path.dirname(inside[0]), os.path.basename(keep))
-                    if not os.path.exists(dest):
-                        shutil.move(keep, dest)
-                        moved.append({"from": keep, "to": dest})
-                        log(f"Moved the better copy into the library: {dest}")
+            slot = None  # where the library copy was, for a better copy from outside
             for p in remove:
-                rel = (os.path.relpath(p, root) if p.startswith(root + os.sep)
-                       else os.path.join("_outside_library", os.path.basename(p)))
-                dest = os.path.join(move_to, rel)
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                if os.path.exists(dest):
-                    base, ext = os.path.splitext(dest)
-                    dest = f"{base} (dupe){ext}"
-                shutil.move(p, dest)
-                moved.append({"from": p, "to": dest})
-        with open(os.path.join(move_to, "moved.json"), "a", encoding="utf-8") as fh:
-            for m in moved:
-                fh.write(json.dumps(m, ensure_ascii=False) + "\n")
-        log(f"Moved {len(moved)} files to {move_to} (list in moved.json)")
+                if _inside(p, root):
+                    rel = os.path.relpath(p, root)
+                    slot = slot or os.path.join(os.path.dirname(p), os.path.basename(keep))
+                else:
+                    rel = os.path.join("_outside_library", os.path.basename(p))
+                try:
+                    # never overwrite an earlier copy: "x (2).mp3", "x (3).mp3"...
+                    do_move(p, unique_path(os.path.join(move_to, rel)))
+                except OSError as e:
+                    log(f"  ERROR moving {p}: {e}")
+            if not _inside(keep, root) and slot:
+                # done after the library copy left, so a same-named file can take its place
+                dest = unique_path(slot)
+                try:
+                    do_move(keep, dest)
+                    log(f"Moved the better copy into the library: {dest}")
+                except OSError as e:
+                    log(f"  ERROR moving {keep} into the library: {e}")
+    log(f"Moved {n} files (list in {os.path.join(move_to, 'moved.json')}; "
+        "song-tagger undo that file to put them back)")

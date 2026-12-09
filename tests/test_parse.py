@@ -1,3 +1,5 @@
+import os
+
 from songtagger.parse import build_hints
 
 R = "/m"
@@ -44,11 +46,11 @@ def test_rename_target():
     t = {"title": "Lose Yourself (From \"8 Mile\")", "artist": "Eminem", "album": "", "date": "2002",
          "tracknumber": "3/12", "genre": "", "albumartist": ""}
     dest, _ = target_for("/m/x/one shot.MP3", t, "{artist} - {title}")
-    assert dest == "/m/x/Eminem - Lose Yourself (From '8 Mile').mp3"
+    assert dest == os.path.join("/m/x", "Eminem - Lose Yourself (From '8 Mile').mp3")
     t2 = dict(t, title="Gangnam Style - www.SongsLover.pk")
     assert target_for("/m/a.mp3", t2, "{artist} - {title}")[0] is None
     t3 = dict(t, title="AC/DC: Live?")
-    assert target_for("/m/a.mp3", t3, "{artist} - {title}")[0] == "/m/Eminem - AC-DC - Live.mp3"
+    assert target_for("/m/a.mp3", t3, "{artist} - {title}")[0] == os.path.join("/m", "Eminem - AC-DC - Live.mp3")
 
 
 def test_common_words_are_not_site_names():
@@ -135,4 +137,24 @@ def test_windows_reserved_names():
     from songtagger.rename import target_for
     t = {"title": "Con", "artist": "X", "album": "", "date": "", "tracknumber": "",
          "genre": "", "albumartist": ""}
-    assert target_for("/m/a.mp3", t, "{title}")[0] == "/m/Con_.mp3"
+    assert target_for("/m/a.mp3", t, "{title}")[0] == os.path.join("/m", "Con_.mp3")
+
+
+def test_progress_bar():
+    import io
+    from songtagger.progress import Progress, fit, width_of
+    out = io.StringIO()
+    with Progress(10, "Looking up", stream=out, enabled=True) as bar:
+        for _ in bar.track(range(9)):
+            pass
+        assert "90%" in bar.line(100) and "9/10" in bar.line(100)
+        bar.update()
+    assert "100%" in out.getvalue() and out.getvalue().endswith("\n")
+    # off when not a terminal: nothing drawn
+    quiet = io.StringIO()
+    with Progress(5, stream=quiet) as bar:
+        bar.update(5)
+    assert quiet.getvalue() == ""
+    # wide characters are measured in terminal columns
+    assert width_of("竹内まりや") == 10 and width_of("e\u0301") == 1
+    assert width_of(fit("竹内まりや Plastic Love", 8)) <= 8
