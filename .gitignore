@@ -1,0 +1,14 @@
+.venv/
+.cache/
+backups/
+plan*.csv
+__pycache__/
+*.egg-info/
+*.log
+.pytest_cache/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+manual-review.csv
+build/
+dist/
